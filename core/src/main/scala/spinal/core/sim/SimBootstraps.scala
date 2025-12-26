@@ -457,7 +457,9 @@ case class SpinalXSimBackendConfig[T <: Component](val rtl               : Spina
                                                val xilinxDevice     : String,
                                                val simScript        : String,
                                                val simulatorFlags   : ArrayBuffer[String] = ArrayBuffer[String](),
-                                               val timePrecision    : TimeNumber = null)
+                                               val timePrecision    : TimeNumber = null,
+                                               val maxCacheEntries  : Int = 100,
+                                               val cachePath        : String = null)
 
 object SpinalXSimBackend {
   class Backend(val signals : ArrayBuffer[Signal], vconfig : XSimBackendConfig) extends XSimBackend(vconfig)
@@ -482,6 +484,8 @@ object SpinalXSimBackend {
     vconfig.userSimulationScript = simScript
     vconfig.xelabFlags        = simulatorFlags.toArray
     vconfig.timePrecision     = if (timePrecision != null) timePrecision.decomposeString else null
+    vconfig.maxCacheEntries   = maxCacheEntries
+    vconfig.cachePath         = cachePath
 
     var signalId = 0
 
@@ -1194,6 +1198,7 @@ case class SpinalSimConfig(
 
       case SpinalSimBackendSel.XSIM =>
         println(f"[Progress] XSIM compilation started")
+        val startAt = System.nanoTime()
         val vConfig = SpinalXSimBackendConfig[T](
           rtl = report,
           waveFormat = _waveFormat,
@@ -1205,9 +1210,13 @@ case class SpinalSimConfig(
           xilinxDevice = _xilinxDevice,
           simScript = _simScript,
           simulatorFlags = _simulatorFlags,
-          timePrecision = _timePrecision
+          timePrecision = _timePrecision,
+          maxCacheEntries = _maxCacheEntries,
+          cachePath = if (!_disableCache) (if (_cachePath != null) _cachePath else s"${_workspacePath}/.cache_xsim") else null
         )
         val backend = SpinalXSimBackend(vConfig)
+        val deltaTimeMs = (System.nanoTime() - startAt) * 1e-6
+        println(f"[Progress] XSIM compilation done in $deltaTimeMs%1.3f ms")
         new SimCompiled(report, compiledPath, this) {
           override def newSimRaw(name: String, seed: Int): SimRaw = {
             val raw = new SimXSim(backend)

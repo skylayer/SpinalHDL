@@ -1,8 +1,9 @@
 package spinal.sim
 
 import java.nio.file.Paths
-import java.io.{File, PrintWriter}
+import java.io.{File, PrintWriter, BufferedInputStream, FileInputStream}
 import java.lang.Thread
+import java.security.MessageDigest
 import scala.io.Source
 import org.apache.commons.io.FileUtils
 
@@ -30,11 +31,20 @@ case class XSimBackendConfig(
                              var waveFormat: WaveFormat = WaveFormat.NONE,
                              var userSimulationScript: String = null,
                              var xelabFlags: Array[String] = null,
-                             var timePrecision: String = null
+                             var timePrecision: String = null,
+                             var maxCacheEntries: Int   = 100,
+                             var cachePath: String      = null
                            )
+
+object XSimBackend {
+  private val cacheGlobalLock = new Object()
+  private val cachePathLockMap = new mutable.WeakHashMap[String, Object]()
+}
 
 class XSimBackend(config: XSimBackendConfig) extends Backend {
   import Backend._
+  import scala.collection.JavaConverters._
+  
   override def isBufferedWrite: Boolean = false
   val rtlIncludeDirs = config.rtlIncludeDirs
   val rtlSourcesPaths = config.rtlSourcesPaths
@@ -48,6 +58,35 @@ class XSimBackend(config: XSimBackendConfig) extends Backend {
   val wavePath = config.wavePath
   val waveFormat = config.waveFormat
   val xilinxDevice = config.xilinxDevice
+  
+  // Cache configuration
+  val cachePath = config.cachePath
+  val cacheEnabled = cachePath != null
+  val maxCacheEntries = config.maxCacheEntries
+  
+  def cacheGlobalSynchronized(function: => Unit) = {
+    if (cacheEnabled) {
+      XSimBackend.cacheGlobalLock.synchronized {
+        function
+      }
+    } else {
+      function
+    }
+  }
+
+  def cacheSynchronized(cacheFile: File)(function: => Unit): Unit = {
+    if (cacheEnabled) {
+      val lock = XSimBackend.cachePathLockMap.synchronized {
+        XSimBackend.cachePathLockMap.getOrElseUpdate(cacheFile.getCanonicalPath(), new Object())
+      }
+
+      lock.synchronized {
+        function
+      }
+    } else {
+      function
+    }
+  }
 
   val format: WaveFormat = {
     val availableFormats = Array(WaveFormat.WDB, WaveFormat.DEFAULT, WaveFormat.NONE)
@@ -367,10 +406,344 @@ class XSimBackend(config: XSimBackendConfig) extends Backend {
     xsiIface
   }
 
-  FileUtils.deleteQuietly(new File(s"${workPath}"))
-  FileUtils.deleteQuietly(new File("xsim.dir"))
-  new File(workPath).mkdirs()
-  generateScript()
-  runScript()
-  compileDriver()
+  // Cache calculation and management
+  var workspaceCacheDir: File = null
+  var hashCacheDir: File = null
+
+  def calculateCacheHash(debug: Boolean = false): String = {
+    val md = MessageDigest.getInstance("SHA-1")
+
+    if (debug) println(s"[Debug] === Cache hash calculation for $toplevelName ===")
+    
+    if (debug) println(s"[Debug] [String Value] cachePath: $cachePath")
+    md.update(cachePath.getBytes())
+    md.update(0.toByte)
+
+    if (debug) println(s"[Debug] [String Value] xilinxDevice: $xilinxDevice")
+    md.update(xilinxDevice.getBytes())
+    md.update(0.toByte)
+
+    if (debug) println(s"[Debug] [String Value] toplevelName: $toplevelName")
+    md.update(toplevelName.getBytes())
+    md.update(0.toByte)
+
+    if (debug) println(s"[Debug] [String Value] waveFormat: $waveFormat")
+    md.update(waveFormat.toString.getBytes())
+    md.update(0.toByte)
+
+    if (config.xelabFlags != null) {
+      val flags = config.xelabFlags.mkString(" ")
+      if (debug) println(s"[Debug] [String Value] xelabFlags: $flags")
+      md.update(flags.getBytes())
+    }
+    md.update(0.toByte)
+
+    if (config.timePrecision != null) {
+      if (debug) println(s"[Debug] [String Value] timePrecision: ${config.timePrecision}")
+      md.update(config.timePrecision.getBytes())
+    }
+    md.update(0.toByte)
+
+    if (config.userSimulationScript != null) {
+      if (debug) println(s"[Debug] [String Value] userSimulationScript: ${config.userSimulationScript}")
+      md.update(config.userSimulationScript.getBytes())
+    }
+    md.update(0.toByte)
+
+    def hashFile(md: MessageDigest, file: File) = {
+      if (debug) println(s"[Debug] [File Content] ${file.getAbsolutePath}")
+      val bis = new BufferedInputStream(new FileInputStream(file))
+      try {
+        val buf = new Array[Byte](1024)
+
+        Iterator.continually(bis.read(buf, 0, buf.length))
+          .takeWhile(_ >= 0)
+          .foreach(md.update(buf, 0, _))
+      } finally {
+        bis.close()
+      }
+    }
+
+    rtlIncludeDirs.foreach { dirname =>
+      if (debug) println(s"[Debug] [Directory Scan] Include dir: $dirname")
+      FileUtils.listFiles(new File(dirname), null, true).asScala.foreach { file =>
+        hashFile(md, file)
+        md.update(0.toByte)
+      }
+      md.update(0.toByte)
+    }
+
+    rtlSourcesPaths.foreach { filename =>
+      hashFile(md, new File(filename))
+      md.update(0.toByte)
+    }
+
+    ipTclSourcesPaths.foreach { filename =>
+      hashFile(md, new File(filename))
+      md.update(0.toByte)
+    }
+
+    xciSourcesPaths.foreach { dirname =>
+      val dir = new File(dirname)
+      if (dir.isDirectory) {
+        if (debug) println(s"[Debug] [Directory Scan] XCI dir: $dirname")
+        FileUtils.listFiles(dir, Array("xci", "xcix"), true).asScala.foreach { file =>
+          hashFile(md, file)
+          md.update(0.toByte)
+        }
+      }
+      md.update(0.toByte)
+    }
+
+    bdSourcesPaths.foreach { dirname =>
+      val dir = new File(dirname)
+      if (dir.isDirectory) {
+        if (debug) println(s"[Debug] [Directory Scan] BD dir: $dirname")
+        FileUtils.listFiles(dir, Array("bd"), true).asScala.foreach { file =>
+          hashFile(md, file)
+          md.update(0.toByte)
+        }
+      }
+      md.update(0.toByte)
+    }
+
+    val digest = md.digest()
+    val hashStr = digest.map(b => f"${b & 0xFF}%02x").mkString("")
+    if (debug) println(s"[Debug] === Calculated hash: $hashStr ===")
+    hashStr
+  }
+
+  def manageCacheEntries(): Unit = {
+    cacheGlobalSynchronized {
+      val cacheDir = new File(cachePath)
+      if (cacheDir.isDirectory()) {
+        if (maxCacheEntries > 0) {
+          val cacheEntriesArr = cacheDir.listFiles()
+            .filter(_.isDirectory())
+            .sortBy(_.lastModified())
+
+          val cacheEntries = cacheEntriesArr.toBuffer
+          val cacheEntryFound = workspaceCacheDir.isDirectory()
+          // Determine how many cache entries we want to keep:
+          // - if the current workspace cache entry already exists, allow up to maxCacheEntries
+          // - if it does not exist yet, keep one slot free to create it (maxCacheEntries - 1)
+          val targetCacheEntries =
+            if (cacheEntryFound) maxCacheEntries else math.max(0, maxCacheEntries - 1)
+
+          while (cacheEntries.length > targetCacheEntries) {
+            if (cacheEntries(0).getCanonicalPath() != hashCacheDir.getCanonicalPath()) {
+              cacheSynchronized(cacheEntries(0)) {
+                FileUtils.deleteQuietly(cacheEntries(0))
+              }
+            }
+            cacheEntries.remove(0)
+          }
+        }
+      }
+    }
+  }
+
+  def compileWithCache(debug: Boolean = false): Unit = {
+    if (cacheEnabled) {
+      val hash = calculateCacheHash(debug)
+      workspaceCacheDir = new File(s"${cachePath}/${hash}/${workspaceName}")
+      hashCacheDir = new File(s"${cachePath}/${hash}")
+      if (debug) println(s"[Debug] Cache directory: ${workspaceCacheDir.getAbsolutePath}")
+      
+      manageCacheEntries()
+    }
+
+    cacheSynchronized(if (hashCacheDir != null) hashCacheDir else new File(workPath)) {
+      var useCache = false
+      val dylibSuffix = if (isWindows) "dll" else "so"
+
+      if (cacheEnabled) {
+        if (debug) println(s"[Debug] Checking cache validity...")
+        val workspaceCacheDirExists = workspaceCacheDir.isDirectory()
+        if (debug) println(s"[Debug] [Cache Check] workspaceCacheDir exists: $workspaceCacheDirExists (${workspaceCacheDir.getAbsolutePath})")
+        
+        if (workspaceCacheDirExists) {
+          // Check if cached files exist
+          val cachedXsimDir = new File(workspaceCacheDir, "xsim.dir")
+          val cachedDriverPath = new File(workspaceCacheDir, s"spinal_xsim.${dylibSuffix}")
+          val cachedHeaderPath = new File(workspaceCacheDir, headerName)
+          val cachedSimDir = new File(workspaceCacheDir, s"${projectName}.sim")
+          
+          val xsimDirExists = cachedXsimDir.isDirectory()
+          val driverExists = cachedDriverPath.exists()
+          val headerExists = cachedHeaderPath.exists()
+          val simDirExists = cachedSimDir.isDirectory()
+          
+          if (debug) println(s"[Debug] [Cache Check] xsim.dir exists: $xsimDirExists (${cachedXsimDir.getAbsolutePath})")
+          if (debug) println(s"[Debug] [Cache Check] driver exists: $driverExists (${cachedDriverPath.getAbsolutePath})")
+          if (debug) println(s"[Debug] [Cache Check] header exists: $headerExists (${cachedHeaderPath.getAbsolutePath})")
+          if (debug) println(s"[Debug] [Cache Check] sim dir exists: $simDirExists (${cachedSimDir.getAbsolutePath})")
+          
+          if (xsimDirExists && driverExists && headerExists && simDirExists) {
+            println("[info] Found cached XSim binaries")
+            useCache = true
+          } else {
+            if (debug) println(s"[Debug] [Cache MISS] Missing required cache files:")
+            if (debug && !xsimDirExists) println(s"[Debug]   - xsim.dir")
+            if (debug && !driverExists) println(s"[Debug]   - spinal_xsim.${dylibSuffix}")
+            if (debug && !headerExists) println(s"[Debug]   - $headerName")
+            if (debug && !simDirExists) println(s"[Debug]   - ${projectName}.sim")
+          }
+        } else {
+          if (debug) println(s"[Debug] [Cache MISS] Cache directory does not exist")
+        }
+      } else {
+        if (debug) println(s"[Debug] Cache is disabled")
+      }
+
+      if (!useCache) {
+        if (debug) println(s"[Debug] Starting full compilation...")
+        // Clean and create workspace
+        FileUtils.deleteQuietly(new File(s"${workPath}"))
+        FileUtils.deleteQuietly(new File("xsim.dir"))
+        new File(workPath).mkdirs()
+        
+        // Full compilation
+        generateScript()
+        runScript()
+        compileDriver()
+        
+        // Save to cache
+        if (cacheEnabled) {
+          FileUtils.deleteQuietly(workspaceCacheDir)
+          workspaceCacheDir.mkdirs()
+          
+          // Copy xsim.dir to cache
+          FileUtils.copyDirectory(new File("xsim.dir"), new File(workspaceCacheDir, "xsim.dir"))
+          
+          // Copy driver to cache
+          FileUtils.copyFile(
+            new File(s"${workPath}/spinal_xsim.${dylibSuffix}"),
+            new File(workspaceCacheDir, s"spinal_xsim.${dylibSuffix}")
+          )
+          
+          // Copy header file for reference
+          FileUtils.copyFile(
+            new File(headerPath),
+            new File(workspaceCacheDir, headerName)
+          )
+          
+          // Copy Vivado project file (.xpr)
+          val vivadoProjectFile = new File(s"${workPath}/${projectName}.xpr")
+          if (vivadoProjectFile.exists()) {
+            FileUtils.copyFile(vivadoProjectFile, new File(workspaceCacheDir, s"${projectName}.xpr"))
+          }
+          
+          // Copy the simulation directory which contains elaborate/compile results
+          val simDir = new File(s"${workPath}/${projectName}.sim")
+          if (simDir.isDirectory()) {
+            FileUtils.copyDirectory(simDir, new File(workspaceCacheDir, s"${projectName}.sim"))
+          }
+          
+          // Copy sources directory
+          val srcsDir = new File(s"${workPath}/${projectName}.srcs")
+          if (srcsDir.isDirectory()) {
+            FileUtils.copyDirectory(srcsDir, new File(workspaceCacheDir, s"${projectName}.srcs"))
+          }
+          
+          // Copy generated sources (if any)
+          val genDir = new File(s"${workPath}/${projectName}.gen")
+          if (genDir.isDirectory()) {
+            FileUtils.copyDirectory(genDir, new File(workspaceCacheDir, s"${projectName}.gen"))
+          }
+          
+          // Copy IP user files (contains generated IP outputs)
+          val ipUserFilesDir = new File(s"${workPath}/${projectName}.ip_user_files")
+          if (ipUserFilesDir.isDirectory()) {
+            FileUtils.copyDirectory(ipUserFilesDir, new File(workspaceCacheDir, s"${projectName}.ip_user_files"))
+          }
+          
+          // Copy cache directory (Vivado IP cache)
+          val vivadoCacheDir = new File(s"${workPath}/${projectName}.cache")
+          if (vivadoCacheDir.isDirectory()) {
+            FileUtils.copyDirectory(vivadoCacheDir, new File(workspaceCacheDir, s"${projectName}.cache"))
+          }
+          
+          // Copy hardware directory
+          val hwDir = new File(s"${workPath}/${projectName}.hw")
+          if (hwDir.isDirectory()) {
+            FileUtils.copyDirectory(hwDir, new File(workspaceCacheDir, s"${projectName}.hw"))
+          }
+          
+          FileUtils.touch(hashCacheDir)
+        }
+      } else {
+        // Use cached files
+        FileUtils.deleteQuietly(new File(s"${workPath}"))
+        FileUtils.deleteQuietly(new File("xsim.dir"))
+        new File(workPath).mkdirs()
+        
+        // Copy xsim.dir from cache
+        FileUtils.copyDirectory(new File(workspaceCacheDir, "xsim.dir"), new File("xsim.dir"))
+        
+        // Copy driver from cache
+        FileUtils.copyFile(
+          new File(workspaceCacheDir, s"spinal_xsim.${dylibSuffix}"),
+          new File(s"${workPath}/spinal_xsim.${dylibSuffix}")
+        )
+        
+        // Copy header file from cache
+        FileUtils.copyFile(
+          new File(workspaceCacheDir, headerName),
+          new File(headerPath)
+        )
+        
+        // Restore Vivado project file (.xpr)
+        val cachedVivadoProjectFile = new File(workspaceCacheDir, s"${projectName}.xpr")
+        if (cachedVivadoProjectFile.exists()) {
+          FileUtils.copyFile(cachedVivadoProjectFile, new File(s"${workPath}/${projectName}.xpr"))
+        }
+        
+        // Restore simulation directory
+        val cachedSimDir = new File(workspaceCacheDir, s"${projectName}.sim")
+        if (cachedSimDir.isDirectory()) {
+          FileUtils.copyDirectory(cachedSimDir, new File(s"${workPath}/${projectName}.sim"))
+        }
+        
+        // Restore sources directory
+        val cachedSrcsDir = new File(workspaceCacheDir, s"${projectName}.srcs")
+        if (cachedSrcsDir.isDirectory()) {
+          FileUtils.copyDirectory(cachedSrcsDir, new File(s"${workPath}/${projectName}.srcs"))
+        }
+        
+        // Restore generated sources
+        val cachedGenDir = new File(workspaceCacheDir, s"${projectName}.gen")
+        if (cachedGenDir.isDirectory()) {
+          FileUtils.copyDirectory(cachedGenDir, new File(s"${workPath}/${projectName}.gen"))
+        }
+        
+        // Restore IP user files
+        val cachedIpUserFilesDir = new File(workspaceCacheDir, s"${projectName}.ip_user_files")
+        if (cachedIpUserFilesDir.isDirectory()) {
+          FileUtils.copyDirectory(cachedIpUserFilesDir, new File(s"${workPath}/${projectName}.ip_user_files"))
+        }
+        
+        // Restore Vivado cache directory
+        val cachedVivadoCacheDir = new File(workspaceCacheDir, s"${projectName}.cache")
+        if (cachedVivadoCacheDir.isDirectory()) {
+          FileUtils.copyDirectory(cachedVivadoCacheDir, new File(s"${workPath}/${projectName}.cache"))
+        }
+        
+        // Restore hardware directory
+        val cachedHwDir = new File(workspaceCacheDir, s"${projectName}.hw")
+        if (cachedHwDir.isDirectory()) {
+          FileUtils.copyDirectory(cachedHwDir, new File(s"${workPath}/${projectName}.hw"))
+        }
+        
+        // Load the driver
+        val driverPath = new File(s"${workPath}/spinal_xsim.${dylibSuffix}").getAbsolutePath
+        System.load(driverPath)
+        
+        FileUtils.touch(hashCacheDir)
+      }
+    }
+  }
+
+  // Execute compilation with cache support
+  compileWithCache(false)
 }
