@@ -79,6 +79,12 @@ abstract class VpiBackend(val config: VpiBackendConfig) extends Backend {
       path
   ).map(path => s"-I$path").mkString(" ") + " "
 
+  // Note: GCC/g++ automatically respects CPLUS_INCLUDE_PATH for header search.
+  // For external libraries like Boost, set these environment variables:
+  //   CPLUS_INCLUDE_PATH - header search paths (used by compiler)
+  //   LIBRARY_PATH - library search paths at link time
+  //   LD_LIBRARY_PATH - library search paths at runtime
+
   def doCmd(command: String, cwd: File, message : String) = {
     val logger = new Logger()
     if(Process(command, cwd)! (logger) != 0){
