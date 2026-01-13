@@ -230,6 +230,11 @@ case class SpinalVCSBackendConfig[T <: Component](override val rtl : SpinalRepor
                                                   val elaborateFlags             : ArrayBuffer[String] = ArrayBuffer[String](),
                                                   val vcsCC                      : Option[String] = None,
                                                   val vcsLd                      : Option[String] = None,
+                                                  val xilinxDevice               : String = "xc7vx485tffg1157-1",
+                                                  val vcsCompiledLibsPath        : Option[String] = None,
+                                                  val vcsCachePath               : Option[String] = None,
+                                                  val maxCacheEntries            : Int = 100,
+                                                  val disableCache               : Boolean = false,
                                                   override val testPath          : String = null) extends
   SpinalVpiBackendConfig[T](rtl,
     waveFormat,
@@ -342,6 +347,17 @@ object SpinalVCSBackend {
       case null => null
       case t => t.decomposeString
     }
+    
+    // Xilinx IP support - only enable export if there are IPs to export
+    vconfig.ipTclSourcesPaths ++= config.rtl.ipTclSourcesPaths.map(new File(_).getAbsolutePath)
+    vconfig.xilinxDevice = config.xilinxDevice
+    vconfig.vcsCompiledLibsPath = config.vcsCompiledLibsPath
+    vconfig.enableXilinxIpExport = config.rtl.ipTclSourcesPaths.nonEmpty
+    
+    // VCS compilation cache
+    vconfig.useCache = !config.disableCache
+    vconfig.maxCacheEntries = config.maxCacheEntries
+    config.vcsCachePath.foreach(p => vconfig.vcsCachePath = p)
 
     val signalsCollector = SpinalVpiBackend(config, vconfig)
 
@@ -695,6 +711,10 @@ case class SpinalSimConfig(
                             var _withLogging       : Boolean = false,
                             var _vcsCC             : Option[String] = None,
                             var _vcsLd             : Option[String] = None,
+                            var _vcsCompiledLibsPath : Option[String] = None,
+                            var _vcsCachePath      : Option[String] = None,
+                            var _vcsMaxCacheEntries : Int = 100,
+                            var _vcsDisableCache   : Boolean = false,
                             var _vcsUserFlags      : VCSFlags = VCSFlags(),
                             var _vcsSimSetupFile   : String = null,
                             var _vcsEnvSetup       : () => Unit = null,
@@ -777,6 +797,32 @@ case class SpinalSimConfig(
   }
   def withVCSLd(ld: String) : this.type = {
     _vcsLd = Some(ld)
+    this
+  }
+  
+  def withVCSCompiledSimLibs(path: String) : this.type = {
+    _vcsCompiledLibsPath = Some(path)
+    this
+  }
+
+  /** Enable VCS compilation cache with optional custom path.
+    * Defaults to simWorkspace/.vcs_cache if path is not provided.
+    */
+  def withVCSCache(path: String = null) : this.type = {
+    _vcsDisableCache = false
+    if (path != null) _vcsCachePath = Some(path)
+    this
+  }
+
+  /** Disable VCS compilation cache */
+  def withVCSCacheDisabled : this.type = {
+    _vcsDisableCache = true
+    this
+  }
+
+  /** Set maximum number of VCS cache entries (default: 100) */
+  def withVCSMaxCacheEntries(count: Int) : this.type = {
+    _vcsMaxCacheEntries = count
     this
   }
 
@@ -1182,6 +1228,10 @@ case class SpinalSimConfig(
           usePluginsCache = !_disableCache,
           vcsCC = _vcsCC,
           vcsLd = _vcsLd,
+          vcsCompiledLibsPath = _vcsCompiledLibsPath,
+          vcsCachePath = _vcsCachePath,
+          maxCacheEntries = _vcsMaxCacheEntries,
+          disableCache = _vcsDisableCache,
           vcsFlags = _vcsUserFlags,
           simSetupFile = _vcsSimSetupFile,
           envSetup = _vcsEnvSetup,
